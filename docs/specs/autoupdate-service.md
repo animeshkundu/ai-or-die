@@ -129,3 +129,12 @@ creates a per-user Task (`ai-or-die`, overridable via `AIORDIE_SERVICE_NAME`):
 Live E2E (port 11433, isolated session dir, real PTY + real swap): 20/20 —
 see validation notes in ADR-0058. Longevity gate: 100 consecutive swaps
 with adopt verified each round; 7-day soak.
+
+## Wedged processes are out of scope here
+
+Whatever the unit manager is, it reacts to process **exit** only, so a wedged
+process (dead event loop, hung PTY drain) keeps its socket and is never
+restarted. That gap is covered separately by the health doctor —
+`docs/specs/health-doctor.md` (ADR-0063), which probes
+`GET /api/health?depth=full` and restarts via `ServiceInstaller.restart()` only
+when HTTP is unresponsive *and* no turn is in flight.

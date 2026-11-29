@@ -11,6 +11,7 @@ Central documentation for the ai-or-die project -- a Node.js web application tha
 ## Specifications
 
 - [Server](specs/server.md)
+- [Health Doctor](specs/health-doctor.md)
 - [CLI Bridges](specs/bridges.md)
 - [Session Store](specs/session-store.md)
 - [Authentication](specs/authentication.md)
@@ -33,6 +34,7 @@ Central documentation for the ai-or-die project -- a Node.js web application tha
 - [ADR-0008: E2E Parallelization](adrs/0008-e2e-parallelization.md)
 - [ADR-0008: File Browser Architecture](adrs/0008-file-browser-architecture.md)
 - [ADR-0009: Output Throttling](adrs/0009-output-throttling.md)
+- [ADR-0063: Health Doctor — restart only when the user has no escape hatch](adrs/0063-health-doctor.md)
 
 ## Agent Instructions
 

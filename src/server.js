@@ -47,6 +47,7 @@ const TranscriptBuffer = require('./sticky-note-transcript');
 const { createControlRouter } = require('./control/routes');
 const { ArtifactReviewStore, createArtifactReviewRouter, createAssetTokenSigner, buildArtifactPushPayload, artifactPushEnabledFromEnv } = require('./artifact-review');
 const { deriveStatus, awaitingKindForPendingTool, awaitingFromScreen, TRUST_PROMPT_REGEX, DEFAULT_UNBOUND_QUIET_MS } = require('./control/session-status');
+const { EventLoopMeter, collectHealthSnapshot } = require('./health/snapshot');
 const { detectAwaiting, detectTurnState } = require('./control/jsonl-awaiting');
 
 // HOT-08: per-WebSocket-message size cap. Gates JSON.parse so a single
@@ -1683,6 +1684,13 @@ class ClaudeCodeWebServer {
     // Commands API removed
 
     this.app.get('/api/health', (req, res) => {
+      // ?depth=full adds the health-doctor surface (event-loop lag, per-session
+      // activity recency, mesh sidecar liveness). The DEFAULT shape stays
+      // byte-identical: external probes, docs and the longevity harness depend on
+      // these three fields, and an expensive read must never be implicit.
+      if (req.query && req.query.depth === 'full') {
+        return this._sendDeepHealth(res);
+      }
       res.json({
         status: 'ok',
         claudeSessions: this.claudeSessions.size,
@@ -4145,6 +4153,11 @@ class ClaudeCodeWebServer {
           // Verify the session exists and the WebSocket is part of it
           const session = this.claudeSessions.get(wsInfo.claudeSessionId);
           if (session && session.connections.has(wsId)) {
+            // A human is typing: stamp input recency BEFORE any await below so a
+            // wedged send still records that someone was interacting. Consumed by
+            // the health snapshot only (src/health/snapshot.js); it never gates
+            // send delivery.
+            this._noteSessionInput?.(wsInfo.claudeSessionId);
             // Only send if an agent is running in this session
             if (session.active && session.agent) {
               try {
@@ -5103,6 +5116,61 @@ class ClaudeCodeWebServer {
     return binding._awaiting;
   }
 
+  /**
+   * Deep health probe for the external doctor (`ai-or-die service doctor`) and
+   * `GET /api/health?depth=full`.
+   *
+   * Deliberately forgiving: a doctor probing a *degraded* server must still get an
+   * answer, so a failing status rollup degrades to the cheap snapshot instead of
+   * 500ing. Never throws.
+   */
+  async _sendDeepHealth(res) {
+    let statuses = null;
+    try {
+      const entries = [];
+      for (const [id, session] of this.claudeSessions) {
+        // Only RUNNING sessions carry an interaction state worth paying for; a
+        // dead session's status is already implied by lifecycle.
+        if (!session || !session.active) continue;
+        entries.push(id);
+      }
+      const settled = await Promise.allSettled(entries.map((id) => this._controlDerivedStatus(id)));
+      statuses = {};
+      settled.forEach((r, i) => {
+        if (r && r.status === 'fulfilled' && r.value) statuses[entries[i]] = r.value;
+      });
+    } catch (_) {
+      statuses = null; // degrade to the cheap snapshot
+    }
+
+    if (!this._healthMeter) {
+      // Started lazily so the histogram window begins when health is first asked
+      // about, not at boot (a doctor reading p99 at t=2s must see a real window).
+      this._healthMeter = new EventLoopMeter({ resolution: 20 });
+      this._healthMeter.start();
+    }
+
+    try {
+      const snapshot = collectHealthSnapshot({
+        server: this,
+        sessions: this.claudeSessions,
+        statuses,
+        meter: this._healthMeter,
+      });
+      res.json(snapshot);
+    } catch (err) {
+      // Last resort: the minimal shape, never a 500 — a doctor must be able to
+      // tell "wedged" from "answered, but could not assemble details".
+      res.json({
+        status: 'ok',
+        degradedProbe: true,
+        error: err && err.message ? String(err.message) : 'snapshot failed',
+        pid: process.pid,
+        sampledAt: Date.now(),
+      });
+    }
+  }
+
   async _controlDerivedStatus(id) {
     const session = this.claudeSessions.get(id);
     if (!session) return null;
@@ -5182,6 +5250,23 @@ class ClaudeCodeWebServer {
   //               flaps to idle (review caveat).
   // We NEVER emit turn_ended from here — callers key on became_idle for coarse
   // completion; the honest fix for unbound is NO_TURN_BINDING, not a fake turn.
+  /**
+   * Record that a human sent input to a session. Counterpart to
+   * _controlRecordPtyOutput: output proves the *agent* is working, input proves a
+   * *person* is present. Neither implies the other, and reading a screen
+   * produces neither.
+   *
+   * Deliberately a single Date.now() on an already-hot path: no I/O, no maps, no
+   * events, and it must never throw (it is called mid-send). Read by
+   * src/health/snapshot.js; nothing gates delivery on it.
+   */
+  _noteSessionInput(sessionId) {
+    try {
+      const session = this.claudeSessions.get(sessionId);
+      if (session) session._ctlLastInputAt = Date.now();
+    } catch (_) { /* never break a keypress */ }
+  }
+
   _controlRecordPtyOutput(sessionId) {
     const session = this.claudeSessions.get(sessionId);
     if (!session) return;
@@ -5710,6 +5795,7 @@ class ClaudeCodeWebServer {
       const bridge = this._controlInputBridge(sessionId, session);
       const timeoutMs = this._controlClampInt(awaitMs, 120000, 0, 180000);
       const text = message == null ? '' : String(message);
+      this._noteSessionInput?.(sessionId);
       // F1/F18: classify the agent's turn capability up front.
       //   'terminal' — a shell / non-claude agent: NO turn model, so confirmation is
       //                N/A (return honest delivery, never a false negative).
@@ -5969,6 +6055,7 @@ class ClaudeCodeWebServer {
       return this._controlSteeringLock(sessionId, async () => {
         const bridge = this._controlInputBridge(sessionId, session);
         const data = this._controlKeyBytes(keys, raw === true);
+        this._noteSessionInput?.(sessionId);
         await bridge.sendInput(sessionId, data);
         return { keysId: uuidv4(), delivered: true, duplicated: false };
       });

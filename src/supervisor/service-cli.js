@@ -16,7 +16,8 @@
 
 const path = require('path');
 
-const SERVICE_OWN_FLAGS = new Set(['--no-hibernation-guard', '--disable-hibernation', '--json']);
+const SERVICE_OWN_FLAGS = new Set(['--no-hibernation-guard', '--disable-hibernation', '--json',
+  '--fix', '--quiet', '--rotate-logs', '--port', '--lines']);
 
 /**
  * Split extra CLI args (argv after `service <sub>`) into service-own options
@@ -60,6 +61,18 @@ function parseServiceArgs(extraArgs = []) {
     }
     if (!verbatim && a === '--json') {
       result.json = true;
+      continue;
+    }
+    if (!verbatim && a === '--fix') {
+      result.fix = true;
+      continue;
+    }
+    if (!verbatim && a === '--quiet') {
+      result.quiet = true;
+      continue;
+    }
+    if (!verbatim && a === '--rotate-logs') {
+      result.rotateLogs = true;
       continue;
     }
     if (!verbatim && (a === '--lines' || a === '--lines=N')) {
@@ -107,6 +120,118 @@ function findServiceEntry(callerDir = path.join(__dirname, '..', '..', 'bin')) {
 }
 
 /**
+ * Resolve the port the doctor probes. `--port N` may arrive inside `serverArgs`
+ * (it is normally persisted for the unit), so look there before falling back.
+ */
+function resolveDoctorPort(parsed = {}) {
+  const envPort = parseInt(process.env.AIORDIE_DOCTOR_PORT, 10);
+  if (Number.isFinite(envPort) && envPort > 0) return envPort;
+  const args = Array.isArray(parsed.serverArgs) ? parsed.serverArgs : [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = String(args[i]);
+    if (a === '--port') {
+      const n = parseInt(args[i + 1], 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    } else if (a.startsWith('--port=')) {
+      const n = parseInt(a.slice('--port='.length), 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return 7777;
+}
+
+// Exit codes for `service doctor` — a machine-readable contract so cron, launchd
+// and a human all read the same result. 3 is deliberately distinct from 1:
+// "needs a restart" is actionable, "degraded" is informational.
+const DOCTOR_EXIT = Object.freeze({
+  HEALTHY: 0,      // healthy or transient
+  DEGRADED: 1,     // answering, but a subsystem is sick (mesh/disk) — no action taken
+  USAGE: 2,
+  RESTART_NEEDED: 3, // unresponsive/flapping, or a restart was attempted and failed
+});
+
+/**
+ * `ai-or-die service doctor [--fix] [--json] [--quiet] [--rotate-logs] [--port N]`
+ *
+ * Report-only unless --fix is given. The verdict logic lives in ./doctor.js and
+ * the orchestration in ./doctor-runner.js; this function only owns argv → runner
+ * wiring, output formatting and the exit code.
+ */
+async function runDoctorSubcommand(parsed, installer, logger = console) {
+  const { DoctorRunner } = require('./doctor-runner');
+  const { VERDICTS, ACTIONS, resolveConfig } = require('./doctor');
+
+  // `--port 7778` is normally persisted as a serverArg; for doctor we READ it so
+  // the same flag works. Env override wins for a second instance.
+  const port = resolveDoctorPort(parsed);
+  const logFile = process.env.AIORDIE_DOCTOR_LOG
+    || require('./constants').SUPERVISOR_LOG_FILE;
+
+  let supervised = true;
+  try {
+    // status() is cheap and tells us whether a unit exists at all; an
+    // unsupervised `node bin/ai-or-die.js` instance must never be "restarted".
+    const st = installer && typeof installer.status === 'function' ? installer.status() : null;
+    if (st && st.installed === false) supervised = false;
+  } catch (_) { supervised = true; }
+
+  const runner = new DoctorRunner({
+    port,
+    logFile,
+    config: resolveConfig(),
+    logger: parsed.quiet ? { log() {}, warn() {}, error() {} } : logger,
+    restart: () => installer.restart(),
+  });
+
+  if (parsed.rotateLogs) {
+    try {
+      require('./service-logging').maybeRotate(logFile);
+    } catch (_) { /* rotation is best-effort */ }
+  }
+
+  const report = await runner.run({ fix: !!parsed.fix, rotateLogs: !!parsed.rotateLogs, supervised });
+  delete report.lastGood; // large; the postmortem keeps it when relevant
+
+  if (parsed.json) {
+    logger.log(JSON.stringify(report, null, 2));
+  } else if (!parsed.quiet) {
+    logger.log(`ai-or-die doctor (port ${port})`);
+    logger.log(`  verdict: ${report.verdict}`);
+    logger.log(`  action:  ${report.action}${parsed.fix ? '' : '  (report-only; pass --fix to act)'}`);
+    logger.log(`  reason:  ${report.reason}`);
+    if (report.postmortem) logger.log(`  evidence: ${report.postmortem}`);
+    if (report.restarted === true) logger.log('  restarted: yes');
+    if (report.restarted === false) logger.log('  restarted: NO — needs a manual fix');
+  }
+
+  // Exit-code contract (docs/specs/health-doctor.md):
+  //   0 healthy, OR the problem was found and successfully remediated (--fix)
+  //   1 answering but degraded (mesh/disk) — informational, nothing to do
+  //   3 needs a human/restart: unresponsive, flapping, unsupervised, or a
+  //     restart that was attempted and failed
+  let exitCode = DOCTOR_EXIT.HEALTHY;
+  if (report.restarted === true) {
+    exitCode = DOCTOR_EXIT.HEALTHY; // remediated in this run
+  } else if (report.restarted === false) {
+    exitCode = DOCTOR_EXIT.RESTART_NEEDED; // we tried and it did not come back
+  } else if (report.verdict === VERDICTS.DEGRADED) {
+    exitCode = DOCTOR_EXIT.DEGRADED;
+  } else if (report.action === ACTIONS.RESTART
+    || report.verdict === VERDICTS.FLAPPING
+    || report.verdict === VERDICTS.UNSUPERVISED) {
+    exitCode = DOCTOR_EXIT.RESTART_NEEDED;
+  }
+  if (exitCode !== DOCTOR_EXIT.HEALTHY) {
+    const err = new Error(`doctor: ${report.verdict} (${report.reason})`);
+    err.exitCode = exitCode;
+    // Return the report so programmatic callers still get it, but signal the code.
+    err.report = report;
+    throw err;
+  }
+  return report;
+}
+
+/**
  * Run the service subcommand. `installer` is a ServiceInstaller (real or
  * test double); `logger` defaults to console. Resolves with the result object
  * (and prints human-readable lines); rejects on failure.
@@ -137,6 +262,9 @@ async function runServiceCommand(sub, parsed, installer, logger = console) {
     }
     return result;
   }
+  if (sub === 'doctor') {
+    return runDoctorSubcommand(parsed, inst, logger);
+  }
   if (sub === 'uninstall') {
     const result = inst.uninstall();
     logger.log(JSON.stringify(result));
@@ -158,7 +286,7 @@ async function runServiceCommand(sub, parsed, installer, logger = console) {
     }
     return { logs: true, file: SUPERVISOR_LOG_FILE };
   }
-  const err = new Error('Usage: ai-or-die service <install|uninstall|status|logs> [--port N] [--mesh] [--no-hibernation-guard]');
+  const err = new Error('Usage: ai-or-die service <install|uninstall|status|logs|doctor> [--port N] [--mesh] [--fix] [--json] [--rotate-logs] [--no-hibernation-guard]');
   err.code = 'EUSAGE';
   throw err;
 }
@@ -178,10 +306,24 @@ function handleServiceArgv(argv = process.argv, logger = console) {
       process.exit(2);
       return;
     }
+    // Exit codes are the contract for cron/launchd (docs/specs/health-doctor.md):
+    // 0 healthy/transient, 1 degraded, 3 restart needed/failed, 2 usage.
+    if (e && typeof e.exitCode === 'number') {
+      logger.error('service command failed:', e && e.message);
+      process.exit(e.exitCode);
+    }
     logger.error('service command failed:', e && e.message);
     process.exit(1);
   });
   return true;
 }
 
-module.exports = { parseServiceArgs, findServiceEntry, runServiceCommand, handleServiceArgv };
+module.exports = {
+  parseServiceArgs,
+  findServiceEntry,
+  runServiceCommand,
+  runDoctorSubcommand,
+  resolveDoctorPort,
+  handleServiceArgv,
+  DOCTOR_EXIT,
+};
