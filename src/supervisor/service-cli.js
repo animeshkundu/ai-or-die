@@ -44,6 +44,9 @@ function parseServiceArgs(extraArgs = []) {
     noHibernationGuard: false,
     lines: 100,
     json: false,
+    fix: false,
+    quiet: false,
+    rotateLogs: false,
     droppedAuth: false,
   };
   const args = Array.isArray(extraArgs) ? extraArgs.slice() : [];
@@ -175,11 +178,21 @@ async function runDoctorSubcommand(parsed, installer, logger = console) {
     if (st && st.installed === false) supervised = false;
   } catch (_) { supervised = true; }
 
+  // --json owns stdout: the runner's human lines would otherwise precede the
+  // document and make `service doctor --json | jq` fail on every non-healthy
+  // verdict — precisely when a script needs to parse it.
+  const runnerLogger = (parsed.quiet || parsed.json)
+    ? { log() {}, warn() {}, error() {} }
+    : logger;
+
   const runner = new DoctorRunner({
     port,
     logFile,
+    // Read at call time (not require time) so AI_OR_DIE_HOME can relocate the
+    // doctor's state for a second instance — or for a test.
+    baseDir: process.env.AI_OR_DIE_HOME || undefined,
     config: resolveConfig(),
-    logger: parsed.quiet ? { log() {}, warn() {}, error() {} } : logger,
+    logger: runnerLogger,
     restart: () => installer.restart(),
   });
 

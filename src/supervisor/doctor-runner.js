@@ -16,7 +16,11 @@ const os = require('os');
 
 const { decideVerdict, resolveConfig, VERDICTS, ACTIONS } = require('./doctor');
 
-const DEFAULT_BASE = path.join(os.homedir(), '.ai-or-die');
+// Same base as src/supervisor/constants.js, so AI_OR_DIE_HOME relocates the
+// doctor's state too (tests rely on this; so does a second instance on one host).
+function defaultBase() {
+  return process.env.AI_OR_DIE_HOME || path.join(os.homedir(), '.ai-or-die');
+}
 const HISTORY_MAX = 200;
 const LOG_TAIL_LINES = 100;
 const LAST_GOOD_MAX_AGE_MS = 24 * 3600 * 1000; // beyond this, treat as no cache
@@ -65,7 +69,7 @@ class DoctorRunner {
    */
   constructor(options = {}) {
     this.port = options.port || 7777;
-    this.baseDir = options.baseDir || DEFAULT_BASE;
+    this.baseDir = options.baseDir || defaultBase();
     this.logFile = options.logFile || path.join(this.baseDir, 'logs', 'supervisor.log');
     this._fetch = options.fetch || (typeof fetch === 'function' ? fetch : null);
     this._restart = options.restart || null;

@@ -136,5 +136,5 @@ Rejected alternatives:
 - `docs/specs/health-doctor.md`
 - Tests: `test/health-snapshot.test.js`, `test/supervisor-doctor-decide.test.js`,
   `test/supervisor-doctor-runner.test.js`
-- `docs/history/macos-launchagent-boot-2026.md` (the deployment that exposed it)
+- The macOS login-agent deployment that exposed it (hand-rolled LaunchAgent appending to `~/.ai-or-die/logs/launchd-out.log`; documented in the mesh second-node work, ADR-0062)
 - `docs/adrs/0058-autoupdating-service.md` (why PTYs cannot survive)

@@ -102,11 +102,23 @@ Two guards on the restart path:
 | `AIORDIE_DOCTOR_FLAP_WINDOW_MS` | 3 600 000 | 60 s … 24 h |
 | `AIORDIE_DOCTOR_FLAP_LIMIT` | 3 | 1 … 100 |
 | `AIORDIE_DOCTOR_PORT` | — | overrides `--port` |
+| `AI_OR_DIE_HOME` | `~/.ai-or-die` | relocates the state dir below (second instance on one host) |
 | `AIORDIE_DOCTOR_LOG` | `<base>/logs/supervisor.log` | postmortem log tail source |
 | `AIORDIE_DOCTOR_DISABLE` | unset | `1` disables all action |
 
 Every value is `parseInt` + clamped, because `0`/negative/`NaN` would hot-loop a
 restarter (same rule as `src/supervisor/autoupdater.js:49-57`).
+
+## Output contract
+
+`--json` owns stdout. The runner's human lines are suppressed on `--json` (and on
+`--quiet`), because a leading `⚠ [doctor] …` line makes `service doctor --json |
+jq` fail to parse — precisely when a script needs to read the verdict. Exactly one
+JSON document is printed; the large `lastGood` snapshot is stripped (the postmortem
+keeps it when it mattered).
+
+`--quiet` suppresses all output but keeps the exit code, which is what the
+watchdog uses.
 
 ## State written under `~/.ai-or-die/watchdog/`
 
@@ -140,15 +152,28 @@ and silently lose the log.
   cases load-bearing: busy wedge must `wait`; flapping/mesh/disk must never
   `restart`; unsupervised must `alert`.
 - `test/supervisor-doctor-runner.test.js` — last-good caching (and refusing to
-  cache a shallow body), cooldown across runs, update-in-flight skip, failed
-  restart reported as `restarted: false` with no cooldown clock, and the
-  `ServiceInstaller.restart()` argv per platform.
+  cache a shallow body), cooldown across runs, update-in-flight skip, and a failed
+  restart reported as `restarted: false` with no cooldown clock.
+- `test/supervisor-service-doctor-cli.test.js` — the scheduler-visible contract:
+  doctor-own flags are consumed rather than forwarded as serverArgs, port
+  resolution (env > `--port` > 7777), the 0/1/2/3 exit codes, `--json` printing a
+  single parseable document, `--quiet` printing nothing, an unsupervised instance
+  never attempting a restart, and an installer whose `status()` throws not
+  crashing the run.
+- `test/supervisor-service-installer.test.js` — `ServiceInstaller.restart()` argv
+  per platform (kickstart / `systemctl --user` / `schtasks`), and that a failing
+  unit is *reported* (`restarted: false`) rather than thrown.
 - Lab drill (never on a live instance): idle wedge → restart in one pass; busy
   wedge → `wait` twice then restart after a shrunken grace; flapping → alert with
   zero restarts; a postmortem exists for each restart.
 
 ## Known limits
 
+- **A server older than this change cannot be deep-probed.** It answers
+  `?depth=full` with the shallow body, so the snapshot has no `sampledAt`/
+  `sessions`; the doctor reports `healthy` with reason `deep_schema_unavailable`
+  rather than inventing mesh/disk checks. The deep surface becomes usable on the
+  first restart onto a build that has it.
 - A process wedged before its first healthy sample has no cache; it is treated as
   idle and restarted.
 - `deriveStatus()` confidence is `low|medium|high`; a stale footer can keep a
