@@ -146,3 +146,63 @@ describe('supervisor/service-installer', function () {
     }
   });
 });
+
+/* restart(): the doctor delegates the kill here. It must never throw — a
+ * throwing restarter turns "needs a human" into "doctor crashed", and the
+ * watchdog would then see a non-contract exit code. */
+describe('ServiceInstaller.restart', function () {
+  it('darwin: kickstart -k on the gui domain', function () {
+    const calls = [];
+    const inst = new ServiceInstaller({
+      platform: 'darwin', homedir: '/tmp/none', baseDir: '/tmp/none',
+      execFileSync: (...a) => { calls.push(a); },
+    });
+    const r = inst.restart({ uid: 501 });
+    assert.strictEqual(r.restarted, true);
+    assert.deepStrictEqual(calls[0], ['launchctl', ['kickstart', '-k', 'gui/501/com.ai-or-die']]);
+  });
+
+  it('linux: systemctl --user restart', function () {
+    const calls = [];
+    const inst = new ServiceInstaller({
+      platform: 'linux', homedir: '/tmp/none', baseDir: '/tmp/none',
+      execFileSync: (...a) => { calls.push(a); },
+    });
+    assert.strictEqual(inst.restart().restarted, true);
+    assert.deepStrictEqual(calls[0], ['systemctl', ['--user', 'restart', 'ai-or-die']]);
+  });
+
+  it('win32: /end then /run', function () {
+    const calls = [];
+    const inst = new ServiceInstaller({
+      platform: 'win32', homedir: 'C:\\none', baseDir: 'C:\\none',
+      execFileSync: (...a) => { calls.push(a); },
+    });
+    assert.strictEqual(inst.restart().restarted, true);
+    assert.deepStrictEqual(calls[0], ['schtasks', ['/end', '/tn', 'ai-or-die']]);
+    assert.deepStrictEqual(calls[1], ['schtasks', ['/run', '/tn', 'ai-or-die']]);
+  });
+
+  it('reports failure instead of throwing when the unit is absent', function () {
+    const inst = new ServiceInstaller({
+      platform: 'darwin', homedir: '/tmp/none', baseDir: '/tmp/none',
+      execFileSync: () => { throw new Error('No such process'); },
+    });
+    const r = inst.restart({ uid: 501 });
+    assert.strictEqual(r.restarted, false);
+    assert.strictEqual(r.reason, 'No such process');
+  });
+
+  it('tolerates schtasks /end failing because the task was not running', function () {
+    const calls = [];
+    const inst = new ServiceInstaller({
+      platform: 'win32', homedir: 'C:\\none', baseDir: 'C:\\none',
+      execFileSync: (...a) => {
+        calls.push(a);
+        if (a[1][0] === '/end') throw new Error('not running');
+      },
+    });
+    assert.strictEqual(inst.restart().restarted, true);
+    assert.deepStrictEqual(calls[1], ['schtasks', ['/run', '/tn', 'ai-or-die']]);
+  });
+});

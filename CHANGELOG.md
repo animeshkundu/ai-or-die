@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Health doctor (`ai-or-die service doctor`): restarts a wedged instance only
+  when the user has no escape hatch left — HTTP is unresponsive (no dashboard, no
+  `service status`, no `POST /api/update/apply`) and no turn is in flight. Adds
+  `GET /api/health?depth=full` (windowed event-loop delay, per-session
+  output/input recency, mesh-sidecar liveness, disk breaker), the missing
+  `_ctlLastInputAt` producer on WS `input` / control `keys` / `message`, a pure
+  eight-rule `decideVerdict()` with a last-good-snapshot cache, postmortem
+  evidence written before any restart, a restart cooldown, flapping detection
+  that never amplifies a restart loop, and `ServiceInstaller.restart()` for
+  launchd/systemd/Task Scheduler. Previously the only failure the service
+  managers could see was process exit, so a hung server with a listening socket
+  was never recovered. See ADR-0063 and `docs/specs/health-doctor.md`.
+- `service doctor --json` emits exactly one parseable JSON document: the runner's
+  human log lines are suppressed under `--json`/`--quiet`, so
+  `ai-or-die service doctor --json | jq` works on unhealthy verdicts too. The
+  doctor's state dir also honours `AI_OR_DIE_HOME`, so a second instance on one
+  host keeps its own `last-good.json`/`history.jsonl`.
 - Mesh sidecar auto-update (on by default, Win11-first): the manager
   verifies the lock-pinned binary on every start (promoting a staged build
   while the image is free) and re-checks every 24h (±15m jitter) for

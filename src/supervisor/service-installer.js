@@ -470,6 +470,56 @@ class ServiceInstaller {
     return results;
   }
 
+  /**
+   * Restart the installed user service, preserving the unit file.
+   *
+   * Used by `ai-or-die service doctor --fix` after decideVerdict() has concluded
+   * the process cannot serve anyone. Deliberately never throws: a doctor that
+   * crashes while reporting a dead service is worse than one that reports
+   * `restarted: false` and lets the caller escalate.
+   *
+   * NOTE: this is a hard restart — PTYs die with the process and claude sessions
+   * are NOT resurrected (only the update swap does that). Callers must have
+   * already established that no in-flight work is being destroyed.
+   *
+   * @param {object} [opts]
+   * @param {number} [opts.uid]  macOS launchd domain uid (defaults to current)
+   * @returns {{restarted:boolean, platform:string, reason?:string, method?:string}}
+   */
+  restart(opts = {}) {
+    if (this._platform === 'linux') {
+      try {
+        this._execFileSync('systemctl', ['--user', 'restart', SERVICE_NAME]);
+        return { restarted: true, platform: 'linux', method: 'systemctl --user restart' };
+      } catch (err) {
+        return { restarted: false, platform: 'linux', reason: err && err.message };
+      }
+    }
+    if (this._platform === 'darwin') {
+      const uid = typeof opts.uid === 'number' ? opts.uid : process.getuid();
+      const domain = `gui/${uid}/${LAUNCHD_LABEL}`;
+      try {
+        // -k so an already-wedged process is killed rather than "already running".
+        this._execFileSync('launchctl', ['kickstart', '-k', domain]);
+        return { restarted: true, platform: 'darwin', method: `launchctl kickstart -k ${domain}` };
+      } catch (err) {
+        return { restarted: false, platform: 'darwin', reason: err && err.message };
+      }
+    }
+    if (this._platform === 'win32') {
+      try {
+        // /end first: an unresponsive task must be terminated, not just "run"
+        // (schtasks /run refuses while the task is running).
+        try { this._execFileSync('schtasks', ['/end', '/tn', SERVICE_NAME]); } catch (_) { /* not running */ }
+        this._execFileSync('schtasks', ['/run', '/tn', SERVICE_NAME]);
+        return { restarted: true, platform: 'win32', method: 'schtasks /end + /run' };
+      } catch (err) {
+        return { restarted: false, platform: 'win32', reason: err && err.message };
+      }
+    }
+    return { restarted: false, platform: String(this._platform), reason: 'unsupported platform' };
+  }
+
   uninstall() {
     if (this._platform === 'linux') {
       try { this._execFileSync('systemctl', ['--user', 'disable', '--now', SERVICE_NAME]); } catch (_) { /* ignore */ }
