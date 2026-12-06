@@ -4,6 +4,11 @@
 
 Accepted (backend implemented; client panel A3 + agent env-injection are follow-ups).
 
+> **Superseded in part by [ADR-0062](0062-artifact-viewer-root-registry.md) (2026-12-06).** The
+> `validatePath()` / `baseFolder`-only sandbox paragraph under "Decision" no longer holds: artifact paths
+> are validated against an explicit root registry (workspace + `~/.claude/plans` writable, `~/.claude` and
+> `~/.pi` read-only). Every other decision below stands.
+
 ## Context
 
 `lavish-axi` pioneered an interactive HTML-artifact review loop: an agent writes a rich HTML artifact, a local

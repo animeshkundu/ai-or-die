@@ -24,6 +24,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AIORDIE_MESH_AUTO_UPDATE=0`, `AIORDIE_AUTO_UPDATE=0`. See ADR-0061 and
   `docs/specs/mesh.md`. Covers the Tailscale client bump to v1.104.1 (#171)
   on the next restart/cycle with zero operator action.
+- Artifact viewer root registry: the panel used to reach only `process.cwd()`,
+  plus a hardcoded `~/.claude/plans` and an `AIORDIE_ARTIFACT_EXTRA_ROOTS`
+  that was set nowhere in either repo, so the artifacts agents actually
+  produce (repo dotdir plans, `~/.claude/plans/*.md` from the ExitPlanMode
+  auto-open, skills, `~/.pi/`) sat out of bounds and the producer could only
+  guess a path and eat a `403` it had no way to act on. Roots are now a
+  registry built once at startup (`workspace` rw, `claude-plans` rw,
+  `claude` ro, `pi` ro, `extra:N` ro), canonicalized with the server's own
+  `_canonicalizePathSync` and compared lexically per request, with writes
+  gated by a separate validator so reads can be wide while writes stay
+  narrow. Two new routes make placement the server's decision instead of the
+  model's: `GET /roots` + `GET /browse` for discovery, and
+  `POST /:id/create` writing `<root>/.aiordie/artifacts/<slug>-<hash8>.<ext>`
+  atomically, content-addressed, inside a readable root by construction.
+  `GET /:id/view` is bounded and async behind a 4-slot gate; `POST
+  /:id/refresh` is a version bump plus one reload broadcast rather than a
+  second reader; `update`'s target is immutable (`409 TARGET_IMMUTABLE`,
+  retarget = `open`); ended reviews age out on the existing eviction tick.
+  The general file-browser sandbox is untouched. See ADR-0062 and
+  `docs/history/artifact-viewer-root-registry-2026.md`.
+
+### Fixed
+- Artifact content cap raised from 2 MiB to 10 MiB, and the real ceiling
+  made reachable. The cap was enforced twice, in two places, with two
+  unrelated numbers: the router compared against `maxArtifactBytes` while the
+  app-wide `express.json()` (~100 KB) parsed `create`/`update` bodies first,
+  so any document over ~75 KB died as an HTML `PayloadTooLargeError` no
+  matter what `AIORDIE_ARTIFACT_MAX_BYTES` said. `/api/artifact` is now
+  exempt from the app-wide parser and the router mounts its own derived from
+  the cap (`artifactBodyLimitBytes(cap) = cap * 4 + 1 MiB`), so raising the
+  env var raises both. The router's own 4-arg error handler answers an
+  over-limit body as structured `413 TOO_LARGE` (`{size, limit}`) and a
+  malformed one as `400 INVALID_REQUEST`, so a client's `JSON.parse` never
+  sees an Express HTML page.
 
 ### Performance
 - HOT-06 — TerminalBridge OSC 7: added a process-wide validated-path
