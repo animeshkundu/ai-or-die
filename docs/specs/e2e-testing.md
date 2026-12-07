@@ -314,23 +314,40 @@ Browser-level tests run Chromium via Playwright, validating the full stack from 
 - Failure artifacts: terminal buffer, WebSocket log, console log, screenshot
 - CI: separate `test-browser` job on ubuntu-latest + windows-latest
 
-**Playwright version floor (>= 1.60.0):**
+**Playwright version floor (>= 1.61.0):**
 
-Playwright releases before 1.60.0 download every browser byte and then hang
-indefinitely during extraction when run on Node >= 24.16
-(microsoft/playwright#41000). CI pins `node-version: '26'`, so every
-`Install Playwright browsers` step stalled until the job-level timeout killed
-it and no browser suite could run. The retry loop around the install cannot
-recover from this: the installer never exits, so it never retries.
+Two floors apply, and the higher one governs. `test/playwright-version-floor.test.js`
+asserts it in both `package.json` and `package-lock.json` so a later dependency
+edit cannot walk back under either.
 
-`@playwright/test` therefore must stay at or above 1.60.0.
-`test/playwright-version-floor.test.js` asserts the floor in both
-`package.json` and `package-lock.json` so a later dependency edit cannot walk
-back under it. Confirmed on Node 26.6.0: 1.58.2 hangs, 1.60.0 completes.
+*1.60.0 - the extraction-hang fix.* Playwright releases before 1.60.0 download
+every browser byte and then hang indefinitely during extraction when run on
+Node >= 24.16 (microsoft/playwright#41000). CI pins `node-version: '26'`, so
+every `Install Playwright browsers` step stalled until the job-level timeout
+killed it and no browser suite could run. The retry loop around the install
+cannot recover from this: the installer never exits, so it never retries.
+Confirmed on Node 26.6.0: 1.58.2 hangs, 1.60.0 completes.
 
-The bundled Chromium moves from 145 to 148 with this floor; the committed
-`09-visual-regression` baselines were re-verified against Chromium 148 and
-still match within the configured `maxDiffPixelRatio: 0.01` tolerance.
+*1.61.0 - ubuntu-26.04 support.* `ubuntu-latest` now resolves to the
+`ubuntu-26.04` runner image. Playwright 1.60.0's platform registry has no
+`ubuntu26.04-x64` entry, so the installer fails immediately rather than
+falling back:
+
+```
+Cannot install dependencies for ubuntu26.04-x64 with Playwright 1.60.0!
+Error: ERROR: Playwright does not support chromium on ubuntu26.04-x64
+```
+
+1.61.0 is the first release carrying the `ubuntu26.04-x64` dependency table and
+the matching Chromium/WebKit download paths. Every `ubuntu-latest` browser and
+longevity-smoke job died in the install step until the floor moved. Full
+diagnosis in `docs/history/ubuntu-2604-runner-breaks-playwright-2026.md`.
+
+The bundled browsers move from Chromium 148 / WebKit 26.4 (1.60.0) to Chromium
+149 / WebKit 26.5 (1.61.0). Both versions were measured against the committed
+`09-visual-regression` snapshots and produce the same verdict case for case, so
+no baseline churn is attributable to the bump; the `maxDiffPixelRatio: 0.01`
+tolerance is unchanged.
 
 ### 5.2 Mock Tool Scripts
 
