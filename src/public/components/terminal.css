@@ -301,6 +301,17 @@
         gap: var(--space-2);
     }
 
+    /* Icon + name only. The description is the one variable-height part of a
+       card: it wraps differently per font stack, which made the card 55px on
+       one runner and 67px on another and pushed the last card below the fold
+       at 852x393. Dropping it pins every row at the 52px min-height so the
+       chooser fits at first paint regardless of which fonts the image ships.
+       The description stays in the aria-label, so assistive tech still reads
+       it. */
+    .terminal-overlay .tool-card-desc {
+        display: none;
+    }
+
     .terminal-overlay .tool-card-icon {
         width: 36px;
         height: 36px;

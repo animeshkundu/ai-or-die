@@ -55,6 +55,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/history/artifact-viewer-root-registry-2026.md`.
 
 ### Fixed
+- Short-landscape assistant chooser fits at first paint on any font stack.
+  In the `max-height: 600px` range the chooser promises every tool card is
+  visible at once, but card height came from the description line, which wraps
+  differently per installed font: 55px rows on the 24.04 runner image, 67px on
+  26.04, so the last card ended 7px below the fold and
+  `76-client-visual-evidence` (which asserts the promise) went red on ubuntu
+  alone. Cards now drop the description in that range, leaving icon and name at
+  the 52px min-height. The full name and description stay in each card's
+  `aria-label`, so assistive tech is unaffected.
 - Playwright **1.60.0 → 1.61.0**, the first release whose platform registry
   carries `ubuntu26.04-x64`. `ubuntu-latest` now resolves to the `ubuntu-26.04`
   runner image, where 1.60.0 answers
