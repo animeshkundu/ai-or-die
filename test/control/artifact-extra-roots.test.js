@@ -46,8 +46,13 @@ describe('validateArtifactPath (extra roots for out-of-workspace plans)', functi
   afterEach(function () {
     if (prevExtra === undefined) delete process.env.AIORDIE_ARTIFACT_EXTRA_ROOTS;
     else process.env.AIORDIE_ARTIFACT_EXTRA_ROOTS = prevExtra;
-    fs.rmSync(baseDir, { recursive: true, force: true });
-    fs.rmSync(plansDir, { recursive: true, force: true });
+    // Windows: a chokidar watcher the server armed on the temp dir can still
+    // hold the directory handle for a few ms after httpServer.close(), which
+    // makes rmSync fail with EPERM and turns a green test red. Retry briefly
+    // instead of failing the after-hook.
+    const rm = (dir) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rm(baseDir);
+    rm(plansDir);
   });
 
   it('accepts a file in an extra root for artifacts but not the general sandbox', async function () {

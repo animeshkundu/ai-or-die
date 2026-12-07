@@ -634,7 +634,7 @@ Save text file content with hash-based optimistic concurrency. Rate-limited to 3
 
 ### `POST /api/files/upload`
 
-Upload a file as base64-encoded JSON. Uses route-specific `express.json({ limit: '10mb' })` to avoid affecting the global body limit. Rate-limited to 30 writes/min/IP.
+Upload a file as base64-encoded JSON. Uses route-specific `express.json({ limit: '20mb' })` and is exempted from the app-wide ~100 KB parser, so this limit governs. Sized for base64 of the 10 MB decoded cap (~14 MB); the decoded-size guard is the real per-file cap. Rate-limited to 30 writes/min/IP.
 
 **Request body:** `{ "targetDir": "...", "fileName": "...", "content": "<base64>", "overwrite": false }`
 
@@ -657,3 +657,73 @@ Stream a file for download or inline preview. Max download size: 100 MB.
 ### Path Validation Enhancement
 
 `validatePath()` is enhanced to resolve symlinks via `fs.realpathSync()` before the `startsWith` check, eliminating TOCTOU race conditions where a symlink could be swapped between validation and file access. This applies to all file browser endpoints as well as the existing folder endpoints.
+
+---
+
+## Artifact Review API
+
+`/api/artifact/:sessionId/*`, mounted **after** the auth middleware by
+`createArtifactReviewRouter()` (`src/artifact-review.js`). The panel contract lives in
+[artifact-panel-v2-contract.md](../architecture/artifact-panel-v2-contract.md); the security posture and the
+root-registry rationale are in [ADR-0062](../adrs/0062-artifact-viewer-root-registry.md).
+
+### Roots, not a single sandbox
+
+Artifact paths validate against an ordered root registry (`src/artifact-roots.js`), NOT the file-browser
+`baseFolder` sandbox. `validatePath()` keeps its strict root for `/api/files/*`, uploads, and the editor.
+
+| id | dir | mode |
+|---|---|---|
+| `workspace` | `baseFolder` (`process.cwd()`) | `rw` |
+| `claude-plans` | `~/.claude/plans` | `rw` |
+| `claude` | `~/.claude` | `ro` |
+| `pi` | `~/.pi` | `ro` |
+| `extra:N` | `AIORDIE_ARTIFACT_EXTRA_ROOTS` entries | `ro` |
+
+Roots are canonicalized once at construction (`Server#_canonicalizePathSync`, which also expands Windows 8.3
+short names and strips the `\?\` prefix) and compared lexically per request. Dedupe is by canonical dir:
+the first id wins and the mode is upgraded to `rw` if any later spelling grants it. Per-root `mode` is
+enforced by a separate write validator (`validateArtifactWritePath`), so `POST /update` and `POST /create`
+refuse `ro` roots with `403 READ_ONLY_ROOT`. Credential-shaped basenames (`.credentials.json`,
+`github_token`, `id_rsa`, …) and key extensions (`.pem`, `.key`, `.p12`, …) are refused inside any root with
+`403 DENIED_FILE`; the root list, not that list, is the boundary.
+
+### Endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/roots` | `{roots:[{id,mode}]}`. Ids and modes only, never host paths, so a token-bearing client learns where it may write, not where the machine keeps things. |
+| `GET` | `/browse?rootId=&path=&limit=&offset=` | One directory listing inside `rootId`. `readdir({withFileTypes:true})`, no per-entry `stat`, no recursion, dotfiles included, `limit` clamped to 200, `hasMore` beyond the page. Escaping `rootId` with `../` is `403 OUTSIDE_ROOT` even when the destination is another allowed root (a destination outside EVERY root fails the root check first and reports `403 OUTSIDE_ROOTS`). Unknown root is `400 INVALID_REQUEST` (with the root list), missing dir `404 NOT_FOUND`. |
+| `POST` | `/:id/open` | Body `{file}`. Validates, `stat`s (`404` missing, `400` non-regular, `413` over the size cap), opens the review, arms the watcher, broadcasts `artifact_review_opened`, returns `{sessionId, key, viewUrl, version, rootId}`. Honors `Idempotency-Key`. |
+| `POST` | `/:id/create` | Body `{content, format:"html"\|"markdown", name?, root?}`. Writes `<root>/.aiordie/artifacts/<slug>-<hash8>.<md\|html>` atomically, appends `/.aiordie/` to `.git/info/exclude` best-effort, then opens. Returns `{ok, created, sessionId, key, version, viewUrl, rootId, path (root-relative), file, format}`. Content-addressed, so identical content re-opens the same file (`created:false`). |
+| `GET` | `/:id/view` | The single reader: `stat` → `413 TOO_LARGE` above `AIORDIE_ARTIFACT_MAX_BYTES` (default 10 MiB), gated async read, markdown fallback shell, SDK injection. Version-derived `ETag` (`W/"v<N>-<size>"`), `Cache-Control: no-store`, `X-Artifact-Version`. A `stale` review re-arms its watcher here. |
+| `POST` | `/:id/refresh` | Bumps the version and broadcasts `artifact_review_reload`; answers `{ok, version, viewUrl, status, visibility}`. Never reads bytes. |
+| `POST` | `/:id/update` | `{html}` xor `{markdown}` (xor `{file}`, which must canonicalize to the current target). Immutable target: a different file is `409 TARGET_IMMUTABLE`; `file` alone degrades to a re-read. `html` against a markdown target or vice versa is `400 FORMAT_MISMATCH`. Missing target is `404 NOT_FOUND`. Atomic tmp+rename write, self-write suppressed so the panel reloads once. Honors `Idempotency-Key`. |
+| `POST` | `/:id/end`, `/:id/dismiss` | Unchanged semantics (end closes, dismiss hides but keeps the channel open). |
+| `GET` | `/:id/history`, `/await`, `/poll` | Unchanged: browser replay, typed drain, frozen legacy long-poll. |
+
+Errors are always structured JSON (`{error:{code,message,...}}`) via `sendArtifactError`, including the 403
+envelope's `allowedRoots`, so a producer client never has to parse an Express HTML error page. Unknown extra
+fields and unknown error codes are surfaced, not rejected (contract §11).
+
+### Body parsing
+
+The router mounts its own `express.json({ limit: artifactBodyLimitBytes(cap) })`, where
+`artifactBodyLimitBytes(cap) = cap * 4 + 1 MiB`, and `/api/artifact` is exempted from the app-wide
+`express.json()` (~100 KB). The `create`/`update` bodies carry the artifact itself, so a body ceiling below
+the content cap makes the cap unreachable: the request is rejected by the parser before any handler runs.
+Deriving the ceiling from the cap keeps the two in lockstep when `AIORDIE_ARTIFACT_MAX_BYTES` changes, and
+the router's own 4-arg error handler answers an over-limit body as `413 TOO_LARGE` JSON with `{size, limit}`
+and a malformed one as `400 INVALID_REQUEST`, so the producer's `JSON.parse` never sees an HTML page.
+
+### Resource bounds
+
+- Whole-file reads are capped by `AIORDIE_ARTIFACT_MAX_BYTES` (default 10 MiB) and run through a 4-slot FIFO
+  read gate (`DEFAULT_READ_CONCURRENCY`); no timers, no `unref`'d handles.
+- The watcher pool is capped at 64. FIFO eviction marks the review `stale` and broadcasts
+  `artifact_review_stale` rather than silently going quiet.
+- `ArtifactReviewStore.sweep({endedTtlMs, maxEntries})` runs on the existing 5-minute eviction tick with
+  `endedTtlMs: 30 min` and `maxEntries: 200`: ended reviews age out and the cap evicts the LRU ended entry
+  first. Open reviews never time out.
+- `Idempotency-Key` replay state is a byte-bounded 256-entry LRU with a 10-minute TTL. A replay returns the
+  stored `{status, body}` without re-bumping the version, re-arming the watcher, or re-broadcasting.

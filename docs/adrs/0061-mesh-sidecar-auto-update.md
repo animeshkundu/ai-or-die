@@ -8,7 +8,8 @@
 ## Context
 
 The mesh sidecar (`mesh/main.go`, `src/mesh-manager.js`) embeds the Tailscale
-client (`mesh/go.mod` pins `tailscale.com`; v1.104.1 at the time of writing).
+client (`mesh/go.mod` pins `tailscale.com`; the version is not restated here
+because it moves — read `go.mod`, or the stamped `MESH-VERSION` line).
 It was pinned by `mesh-sidecar.lock.json`, but `MeshManager.start()` only
 fetched when the stable file was missing: a stale binary survived
 `npm i -g ai-or-die@latest` + restart, and long-lived daemons (the Win11 login

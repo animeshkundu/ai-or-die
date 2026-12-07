@@ -72,6 +72,9 @@ function buildApp(opts) {
   const signer = opts.signer || createAssetTokenSigner(opts.assetSecret || Buffer.from('artifact-routes-test-secret'));
   const baseDir = fs.realpathSync(opts.baseDir);
   const seenPaths = [];
+  // Optional root registry (src/artifact-roots.js): passing it enables GET /roots
+  // and GET /browse, and lets a test exercise the read-only write path.
+  const roots = Array.isArray(opts.roots) ? opts.roots : [];
 
   function validatePath(rawPath) {
     seenPaths.push(rawPath);
@@ -96,7 +99,18 @@ function buildApp(opts) {
     return { valid: true, path: canonical };
   }
 
-  app.use(express.json());
+  // Mirrors src/server.js: the app-wide parser is the Express default (~100kb)
+  // and /api/artifact is EXEMPT, because the artifact router mounts its own
+  // parser sized from its content cap. If this harness kept parsing artifact
+  // bodies at 100kb, these tests would exercise a shape the server does not
+  // ship and would hide exactly the bug they are meant to catch (a large
+  // artifact body dying in the app-wide parser before any route runs).
+  const globalJsonParser = express.json();
+  app.use((req, res, next) => {
+    const p = req.path.replace(/\/+$/, '').toLowerCase() || '/';
+    if (p === '/api/artifact' || p.startsWith('/api/artifact/')) return next();
+    return globalJsonParser(req, res, next);
+  });
   app.use((req, res, next) => { // eslint-disable-line no-unused-vars
     const m = /^\/api\/artifact\/([^/]+)\/asset\/_auth\/([^/]+)(?:\/|$)/.exec(req.path);
     if (m) {
@@ -112,7 +126,10 @@ function buildApp(opts) {
   });
   app.use('/api/artifact', createArtifactReviewRouter({
     store,
-    validatePath,
+    validatePath: opts.validatePath || validatePath,
+    validateWritePath: opts.validateWritePath || null,
+    roots,
+    maxArtifactBytes: opts.maxArtifactBytes,
     mintAssetToken: (sid) => signer.mint(sid),
     broadcastToSession: () => {},
     pollHoldMs: opts.pollHoldMs == null ? 80 : opts.pollHoldMs,
@@ -125,7 +142,7 @@ function buildApp(opts) {
   app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
     res.status(500).json({ error: err.message });
   });
-  return { app, store, validatePath, seenPaths, signer };
+  return { app, store, validatePath, seenPaths, signer, roots };
 }
 
 async function postJson(port, pathname, body) {
@@ -155,6 +172,396 @@ describe('artifact review routes', function () {
 
   afterEach(function () {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  describe('read roots, browse, view bounds and refresh', function () {
+    function buildRooted(extra) {
+      const workspace = fs.realpathSync(tmpDir);
+      const readOnlyDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'artifact-routes-ro-')));
+      const writableDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'artifact-routes-rw-')));
+      const roots = [
+        { id: 'workspace', dir: workspace, mode: 'rw' },
+        { id: 'readonly', dir: readOnlyDir, mode: 'ro' },
+        { id: 'writable', dir: writableDir, mode: 'rw' },
+      ];
+      function resolveUnderRoots(rawPath) {
+        const resolved = fs.existsSync(rawPath) ? fs.realpathSync(rawPath) : path.resolve(rawPath);
+        const root = roots.find((r) => {
+          const rel = path.relative(r.dir, resolved);
+          return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+        });
+        if (!root) return { valid: false, error: 'outside', code: 'OUTSIDE_ROOTS' };
+        return { valid: true, path: resolved, root };
+      }
+      const built = buildApp(Object.assign({
+        baseDir: tmpDir,
+        roots,
+        validatePath: resolveUnderRoots,
+        validateWritePath: (p) => {
+          const res = resolveUnderRoots(p);
+          if (!res.valid) return res;
+          if (res.root.mode !== 'rw') return { valid: false, error: 'read-only root', code: 'READ_ONLY_ROOT', root: res.root };
+          return res;
+        },
+      }, extra || {}));
+      built.readOnlyDir = readOnlyDir;
+      built.writableDir = writableDir;
+      return built;
+    }
+
+    it('serves the root registry as id + mode only', async function () {
+      const { app, readOnlyDir } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const r = await getJson(port, '/api/artifact/roots');
+        assert.equal(r.status, 200);
+        assert.deepEqual(r.body.roots.map((x) => x.id), ['workspace', 'readonly', 'writable']);
+        assert.deepEqual(r.body.roots.map((x) => x.mode), ['rw', 'ro', 'rw']);
+        assert.equal(JSON.stringify(r.body).includes(readOnlyDir), false, 'absolute host paths stay server-side');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('browses one directory per call, dotfiles included, with paging', async function () {
+      fs.mkdirSync(path.join(tmpDir, '.pi'), { recursive: true });
+      for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(tmpDir, 'f' + i + '.html'), 'x');
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const all = await getJson(port, '/api/artifact/browse?rootId=workspace');
+        assert.equal(all.status, 200);
+        assert.equal(all.body.rootId, 'workspace');
+        assert.equal(all.body.path, '');
+        assert.ok(all.body.entries.some((e) => e.name === '.pi' && e.type === 'dir'), 'dotdirs are listed');
+        assert.equal(all.body.total, all.body.entries.length + 0);
+
+        const page = await getJson(port, '/api/artifact/browse?rootId=workspace&limit=2&offset=1');
+        assert.equal(page.body.entries.length, 2);
+        assert.equal(page.body.offset, 1);
+        assert.equal(page.body.hasMore, page.body.total > 3);
+
+        const sub = await getJson(port, '/api/artifact/browse?rootId=workspace&path=.pi');
+        assert.equal(sub.status, 200);
+        assert.equal(sub.body.path, '.pi');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('refuses to browse outside the named root and unknown roots', async function () {
+      const { app, readOnlyDir } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const escape = await getJson(port, '/api/artifact/browse?rootId=workspace&path=../../');
+        assert.equal(escape.status, 403);
+        const unknown = await getJson(port, '/api/artifact/browse?rootId=nope');
+        assert.equal(unknown.status, 400);
+        assert.equal(unknown.body.error.code, 'INVALID_REQUEST');
+        assert.ok(Array.isArray(unknown.body.error.roots));
+        const missing = await getJson(port, '/api/artifact/browse?rootId=readonly&path=absent');
+        assert.equal(missing.status, 404);
+        void readOnlyDir;
+      } finally {
+        server.close();
+      }
+    });
+
+    it('refuses to open an artifact larger than the viewer cap', async function () {
+      const big = path.join(tmpDir, 'big.html');
+      fs.writeFileSync(big, 'x'.repeat(2048));
+      const { app } = buildRooted({ maxArtifactBytes: 512 });
+      const { server, port } = await listen(app);
+      try {
+        const r = await postJson(port, '/api/artifact/s1/open', { file: big });
+        assert.equal(r.status, 413);
+        assert.equal(r.body.error.code, 'TOO_LARGE');
+        assert.equal(r.body.error.limit, 512);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('accepts a create body far larger than the app-wide ~100kb parser limit', async function () {
+      // Regression guard for a cap that was unreachable: with the app-wide
+      // express.json() parsing artifact bodies, any document over ~75 KB died as
+      // an HTML PayloadTooLargeError before POST /create ran, so raising
+      // AIORDIE_ARTIFACT_MAX_BYTES changed nothing. 300 KB of markdown is well
+      // past the old ceiling and well inside the 10 MB default cap.
+      const content = '# Big\n\n' + 'paragraph of review text\n\n'.repeat(12000);
+      assert.ok(Buffer.byteLength(content) > 300 * 1024, 'fixture must exceed the old ~100kb body ceiling');
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const r = await postJson(port, '/api/artifact/s1/create', { content, format: 'markdown', name: 'big' });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.created, true);
+        assert.equal(fs.readFileSync(r.body.file, 'utf8'), content, 'the whole document was written');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('accepts an update body far larger than the app-wide ~100kb parser limit', async function () {
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const opened = await postJson(port, '/api/artifact/s1/open', { file: artifactFile });
+        const html = '<html><body>' + 'y'.repeat(300 * 1024) + '</body></html>';
+        const r = await postJson(port, '/api/artifact/s1/update', { html });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.version, opened.body.version + 1);
+        assert.equal(fs.readFileSync(artifactFile, 'utf8'), html);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('answers a body over the artifact body limit with structured JSON, not an HTML page', async function () {
+      // The derived body limit is `cap * 4 + 1 MiB`, so a small cap makes the
+      // parser boundary cheap to cross. The point is the SHAPE: the Bun client
+      // JSON.parses the error body, so an HTML page from body-parser's default
+      // handler would surface as an unparseable upstream error.
+      const { app } = buildRooted({ maxArtifactBytes: 1024 });
+      const { server, port } = await listen(app);
+      try {
+        const r = await postJson(port, '/api/artifact/s1/create', {
+          content: '<html>x</html>',
+          format: 'html',
+          pad: 'z'.repeat(2 * 1024 * 1024),
+        });
+        assert.equal(r.status, 413);
+        assert.equal(r.body.error.code, 'TOO_LARGE');
+        assert.equal(r.body.error.limit, 1024 * 4 + 1024 * 1024);
+        assert.equal(typeof r.body.error.size, 'number');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('answers malformed artifact JSON with a structured 400', async function () {
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/api/artifact/s1/create`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{not json',
+        });
+        assert.equal(r.status, 400);
+        const body = await r.json();
+        assert.equal(body.error.code, 'INVALID_REQUEST');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('answers view with a version-derived ETag and no-store', async function () {
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const opened = await postJson(port, '/api/artifact/s1/open', { file: artifactFile });
+        const r = await fetch(`http://127.0.0.1:${port}/api/artifact/s1/view`);
+        assert.equal(r.status, 200);
+        assert.equal(r.headers.get('x-artifact-version'), String(opened.body.version));
+        assert.match(r.headers.get('etag') || '', /^W\/"v\d+-\d+"$/);
+        assert.equal(r.headers.get('cache-control'), 'no-store');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('POST /refresh bumps the version and answers JSON instead of 404', async function () {
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const opened = await postJson(port, '/api/artifact/s1/open', { file: artifactFile });
+        assert.equal(opened.status, 200);
+        const r = await fetch(`http://127.0.0.1:${port}/api/artifact/s1/refresh`, { method: 'POST' });
+        assert.equal(r.status, 200, 'artifact_refresh must not 404');
+        const body = await r.json();
+        assert.equal(body.ok, true);
+        assert.ok(body.version > opened.body.version, 'refresh bumps the content version');
+        assert.equal(body.viewUrl, '/api/artifact/s1/view');
+        // Refresh never retargets and never rewrites.
+        assert.match(fs.readFileSync(artifactFile, 'utf8'), /<title>A<\/title>/);
+        // The next /view reports the bumped version.
+        const view = await fetch(`http://127.0.0.1:${port}/api/artifact/s1/view`);
+        assert.equal(view.headers.get('x-artifact-version'), String(body.version));
+      } finally {
+        server.close();
+      }
+    });
+
+    it('refuses a write into a read-only root', async function () {
+      const { app, readOnlyDir } = buildRooted();
+      const roFile = path.join(readOnlyDir, 'x.html');
+      fs.writeFileSync(roFile, '<html>ro</html>');
+      const { server, port } = await listen(app);
+      try {
+        const opened = await postJson(port, '/api/artifact/s1/open', { file: roFile });
+        assert.equal(opened.status, 200, 'read-only roots are still readable');
+        const r = await postJson(port, '/api/artifact/s1/update', { html: '<html>nope</html>' });
+        assert.equal(r.status, 403);
+        assert.equal(r.body.error.code, 'READ_ONLY_ROOT');
+        assert.equal(fs.readFileSync(roFile, 'utf8'), '<html>ro</html>', 'the file is untouched');
+      } finally {
+        server.close();
+        fs.rmSync(readOnlyDir, { recursive: true, force: true });
+      }
+    });
+
+    it('writes update content atomically and rejects a format mismatch', async function () {
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        await postJson(port, '/api/artifact/s1/open', { file: artifactFile });
+        const mismatch = await postJson(port, '/api/artifact/s1/update', { markdown: '# nope' });
+        assert.equal(mismatch.status, 400);
+        assert.equal(mismatch.body.error.code, 'FORMAT_MISMATCH');
+        const ok = await postJson(port, '/api/artifact/s1/update', { html: '<html><body>atomic</body></html>' });
+        assert.equal(ok.status, 200);
+        assert.match(fs.readFileSync(artifactFile, 'utf8'), /atomic/);
+        const leftovers = fs.readdirSync(tmpDir).filter((f) => f.includes('.aiordie-'));
+        assert.deepEqual(leftovers, [], 'no temp files are left behind');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('404s an update whose target file disappeared', async function () {
+      const doomed = path.join(tmpDir, 'doomed.html');
+      fs.writeFileSync(doomed, '<html>doomed</html>');
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        await postJson(port, '/api/artifact/s1/open', { file: doomed });
+        fs.unlinkSync(doomed);
+        const r = await postJson(port, '/api/artifact/s1/update', { html: '<html>x</html>' });
+        assert.equal(r.status, 404);
+        assert.equal(r.body.error.code, 'NOT_FOUND');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('creates an artifact inside a writable root and opens it', async function () {
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const r = await postJson(port, '/api/artifact/s1/create', {
+          content: '# Plan\n\n- one\n- two',
+          format: 'markdown',
+          name: 'My Plan!',
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.created, true);
+        assert.equal(r.body.rootId, 'workspace');
+        assert.equal(r.body.format, 'markdown');
+        assert.match(r.body.path, /^\.aiordie\/artifacts\/my-plan-[0-9a-f]{8}\.md$/);
+        assert.ok(fs.existsSync(r.body.file), 'the file exists on disk');
+        // Creation opens the review, so the panel can render it immediately.
+        const view = await fetch(`http://127.0.0.1:${port}${r.body.viewUrl}`);
+        assert.equal(view.status, 200);
+        assert.match(await view.text(), /data-ai-or-die-artifact-sdk/);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('creating identical content twice is content-addressed and idempotent', async function () {
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const first = await postJson(port, '/api/artifact/s1/create', { content: '<html>same</html>', format: 'html', name: 'card' });
+        const second = await postJson(port, '/api/artifact/s2/create', { content: '<html>same</html>', format: 'html', name: 'card' });
+        assert.equal(first.body.path, second.body.path, 'same content, same name, same file');
+        assert.equal(first.body.created, true);
+        assert.equal(second.body.created, false, 'the second call does not rewrite');
+        const changed = await postJson(port, '/api/artifact/s3/create', { content: '<html>different</html>', format: 'html', name: 'card' });
+        assert.notEqual(changed.body.path, first.body.path, 'different content gets a different hash');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('refuses to create in a read-only or unknown root, or with a bad format', async function () {
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const ro = await postJson(port, '/api/artifact/s1/create', { content: 'x', format: 'html', root: 'readonly' });
+        assert.equal(ro.status, 403);
+        assert.equal(ro.body.error.code, 'READ_ONLY_ROOT');
+        const unknown = await postJson(port, '/api/artifact/s1/create', { content: 'x', format: 'html', root: 'nope' });
+        assert.equal(unknown.status, 400);
+        assert.equal(unknown.body.error.code, 'INVALID_REQUEST');
+        const badFormat = await postJson(port, '/api/artifact/s1/create', { content: 'x', format: 'pdf' });
+        assert.equal(badFormat.status, 400);
+        const noContent = await postJson(port, '/api/artifact/s1/create', { format: 'html' });
+        assert.equal(noContent.status, 400);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('keeps created artifacts out of git status without touching a tracked file', async function () {
+      fs.mkdirSync(path.join(tmpDir, '.git', 'info'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, '.git', 'info', 'exclude'), 'node_modules\n');
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const r = await postJson(port, '/api/artifact/s1/create', { content: '<html>x</html>', format: 'html', name: 'j' });
+        assert.equal(r.status, 200);
+        const exclude = fs.readFileSync(path.join(tmpDir, '.git', 'info', 'exclude'), 'utf8');
+        assert.match(exclude, /^\/\.aiordie\/$/m, 'the artifact dir is locally excluded');
+        assert.match(exclude, /^node_modules$/m, 'the existing exclude content survives');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('creates markdown that the view renders through the markdown shell', async function () {
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const r = await postJson(port, '/api/artifact/s1/create', { content: '# Heading\n\ntext', format: 'markdown', name: 'doc' });
+        const view = await fetch(`http://127.0.0.1:${port}${r.body.viewUrl}`);
+        const html = await view.text();
+        assert.match(html, /md-artifact-root/, 'markdown is wrapped in the reading shell');
+      } finally {
+        server.close();
+      }
+    });
+
+    it('replays an open retried with the same Idempotency-Key without re-opening', async function () {
+      const { app } = buildRooted();
+      const { server, port } = await listen(app);
+      try {
+        const first = await fetch(`http://127.0.0.1:${port}/api/artifact/s1/open`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'Idempotency-Key': 'k1' },
+          body: JSON.stringify({ file: artifactFile }),
+        });
+        const firstBody = await first.json();
+        const second = await fetch(`http://127.0.0.1:${port}/api/artifact/s1/open`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'Idempotency-Key': 'k1' },
+          body: JSON.stringify({ file: artifactFile }),
+        });
+        const secondBody = await second.json();
+        assert.deepEqual(secondBody, firstBody, 'replay returns the stored response');
+        assert.equal(second.status, 200);
+        // A different key is a real second open and bumps the version.
+        const third = await fetch(`http://127.0.0.1:${port}/api/artifact/s1/open`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'Idempotency-Key': 'k2' },
+          body: JSON.stringify({ file: artifactFile }),
+        });
+        assert.ok((await third.json()).version > firstBody.version);
+      } finally {
+        server.close();
+      }
+    });
   });
 
   it('open then view returns artifact HTML with the SDK and asset base injected', async function () {
@@ -668,7 +1075,7 @@ describe('artifact review routes', function () {
       }
     });
 
-    it('POST /update {file} re-reads via validatePath and reloads', async function () {
+    it('POST /update {file} refuses to retarget an open review (409 TARGET_IMMUTABLE)', async function () {
       const other = path.join(tmpDir, 'other.html');
       fs.writeFileSync(other, '<!doctype html><html><body><h2>Updated</h2></body></html>');
       const { app } = buildApp({ baseDir: tmpDir });
@@ -676,11 +1083,21 @@ describe('artifact review routes', function () {
       try {
         await postJson(port, '/api/artifact/s1/open', { file: artifactFile });
         const r = await postJson(port, '/api/artifact/s1/update', { file: other });
-        assert.equal(r.status, 200);
-        assert.equal(r.body.ok, true);
+        assert.equal(r.status, 409);
+        assert.equal(r.body.error.code, 'TARGET_IMMUTABLE');
+        // The review still serves its original target: retargeting is open, not update.
         const view = await fetch(`http://127.0.0.1:${port}/api/artifact/s1/view`);
-        const html = await view.text();
-        assert.match(html, /Updated/, 'view now serves the updated file');
+        assert.doesNotMatch(await view.text(), /Updated/);
+        // Sending the SAME path is still accepted (old clients keep working) and
+        // degrades into a re-read: reload broadcast + version bump, no rewrite.
+        const before = fs.readFileSync(artifactFile, 'utf8');
+        const same = await postJson(port, '/api/artifact/s1/update', { file: artifactFile });
+        assert.equal(same.status, 200);
+        assert.equal(fs.readFileSync(artifactFile, 'utf8'), before, 're-read does not rewrite the file');
+        // file and content together are still a malformed request.
+        const bothKeys = await postJson(port, '/api/artifact/s1/update', { file: artifactFile, html: '<html></html>' });
+        assert.equal(bothKeys.status, 400);
+        assert.equal(bothKeys.body.error.code, 'INVALID_REQUEST');
       } finally {
         server.close();
       }
@@ -702,7 +1119,7 @@ describe('artifact review routes', function () {
       }
     });
 
-    it('POST /update returns tagged-400 INVALID_REQUEST for both / neither / out-of-base', async function () {
+    it('POST /update returns tagged-400 for both / neither and 403 for an out-of-base file', async function () {
       const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'artifact-update-outside-'));
       const outsideFile = path.join(outsideDir, 'evil.html');
       fs.writeFileSync(outsideFile, '<html></html>');
@@ -719,9 +1136,11 @@ describe('artifact review routes', function () {
         assert.equal(neither.status, 400);
         assert.equal(neither.body.error.code, 'INVALID_REQUEST');
 
+        // A file that fails path validation is an access refusal (403), matching
+        // POST /open — it is not a malformed request.
         const outOfBase = await postJson(port, '/api/artifact/s1/update', { file: outsideFile });
-        assert.equal(outOfBase.status, 400);
-        assert.equal(outOfBase.body.error.code, 'INVALID_REQUEST');
+        assert.equal(outOfBase.status, 403);
+        assert.equal(outOfBase.body.error.code, 'ACCESS_DENIED');
       } finally {
         server.close();
         fs.rmSync(outsideDir, { recursive: true, force: true });

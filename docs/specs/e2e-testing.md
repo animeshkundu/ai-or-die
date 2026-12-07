@@ -18,7 +18,7 @@ Budgets are also scoped to the phase each one is named for. The flood budget is 
 
 The split-geometry case asserts the documented behaviour for the device class it actually got, because split view is desktop-only: it measures the available width, and requires the split to have opened and its panes to have sent geometry when that width is at least 700px, or the split to have been refused when it is narrower. The invariant the case is named for -- no geometry below 20 columns or 5 rows ever reaches a PTY -- is asserted unconditionally, including on the main terminal after the split closes. The case does not run on `client-redesign-webkit`; see ADR-0049.
 
-`e2e/tests/76-client-visual-evidence.spec.js` attaches dark and light screenshots at 1280x800, 393x852, and 852x393 on all redesign projects, while asserting the blocking chooser stays within horizontal bounds, clears the elevated tab strip, and initially displays every tool card without clipping in short landscape.
+`e2e/tests/76-client-visual-evidence.spec.js` attaches dark and light screenshots at 1280x800, 393x852, and 852x393 on all redesign projects, while asserting the blocking chooser stays within horizontal bounds, clears the elevated tab strip, and initially displays every tool card without clipping in short landscape. That last assertion is font-metric sensitive: card height comes from the description line, which wraps differently per installed font stack (55px rows on one runner image, 67px on another). Short landscape therefore hides the description, pinning each row at its min-height so the gate tests the layout rather than the image's fonts.
 
 `waitForTerminalText` in `e2e/helpers/terminal-helpers.js` is wrap-aware: rows flagged `isWrapped` are rejoined into their logical line before the search. A logical line wider than the terminal spans several buffer rows and `translateToString` returns one row, so a naive per-row search never matches text straddling the wrap point. The terminal is narrower on Windows than on Linux at the same CSS viewport (38 versus 41 columns at 393px wide, from font metrics), so a marker that fits on one row on Linux can wrap on Windows and hang the search until timeout.
 
@@ -314,23 +314,40 @@ Browser-level tests run Chromium via Playwright, validating the full stack from 
 - Failure artifacts: terminal buffer, WebSocket log, console log, screenshot
 - CI: separate `test-browser` job on ubuntu-latest + windows-latest
 
-**Playwright version floor (>= 1.60.0):**
+**Playwright version floor (>= 1.61.0):**
 
-Playwright releases before 1.60.0 download every browser byte and then hang
-indefinitely during extraction when run on Node >= 24.16
-(microsoft/playwright#41000). CI pins `node-version: '26'`, so every
-`Install Playwright browsers` step stalled until the job-level timeout killed
-it and no browser suite could run. The retry loop around the install cannot
-recover from this: the installer never exits, so it never retries.
+Two floors apply, and the higher one governs. `test/playwright-version-floor.test.js`
+asserts it in both `package.json` and `package-lock.json` so a later dependency
+edit cannot walk back under either.
 
-`@playwright/test` therefore must stay at or above 1.60.0.
-`test/playwright-version-floor.test.js` asserts the floor in both
-`package.json` and `package-lock.json` so a later dependency edit cannot walk
-back under it. Confirmed on Node 26.6.0: 1.58.2 hangs, 1.60.0 completes.
+*1.60.0 - the extraction-hang fix.* Playwright releases before 1.60.0 download
+every browser byte and then hang indefinitely during extraction when run on
+Node >= 24.16 (microsoft/playwright#41000). CI pins `node-version: '26'`, so
+every `Install Playwright browsers` step stalled until the job-level timeout
+killed it and no browser suite could run. The retry loop around the install
+cannot recover from this: the installer never exits, so it never retries.
+Confirmed on Node 26.6.0: 1.58.2 hangs, 1.60.0 completes.
 
-The bundled Chromium moves from 145 to 148 with this floor; the committed
-`09-visual-regression` baselines were re-verified against Chromium 148 and
-still match within the configured `maxDiffPixelRatio: 0.01` tolerance.
+*1.61.0 - ubuntu-26.04 support.* `ubuntu-latest` now resolves to the
+`ubuntu-26.04` runner image. Playwright 1.60.0's platform registry has no
+`ubuntu26.04-x64` entry, so the installer fails immediately rather than
+falling back:
+
+```
+Cannot install dependencies for ubuntu26.04-x64 with Playwright 1.60.0!
+Error: ERROR: Playwright does not support chromium on ubuntu26.04-x64
+```
+
+1.61.0 is the first release carrying the `ubuntu26.04-x64` dependency table and
+the matching Chromium/WebKit download paths. Every `ubuntu-latest` browser and
+longevity-smoke job died in the install step until the floor moved. Full
+diagnosis in `docs/history/ubuntu-2604-runner-breaks-playwright-2026.md`.
+
+The bundled browsers move from Chromium 148 / WebKit 26.4 (1.60.0) to Chromium
+149 / WebKit 26.5 (1.61.0). Both versions were measured against the committed
+`09-visual-regression` snapshots and produce the same verdict case for case, so
+no baseline churn is attributable to the bump; the `maxDiffPixelRatio: 0.01`
+tolerance is unchanged.
 
 ### 5.2 Mock Tool Scripts
 

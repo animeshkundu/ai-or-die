@@ -22,8 +22,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backup once (live-but-URL-less children are left alone) and are quarantined
   persistently (`mesh/quarantine.json`, 30-day TTL). Kill-switches:
   `AIORDIE_MESH_AUTO_UPDATE=0`, `AIORDIE_AUTO_UPDATE=0`. See ADR-0061 and
-  `docs/specs/mesh.md`. Covers the Tailscale client bump to v1.104.1 (#171)
-  on the next restart/cycle with zero operator action.
+  `docs/specs/mesh.md`.
+- Embedded Tailscale client v1.104.1 → **v1.106.4** (`mesh/go.mod`), which the
+  auto-update machinery above ships to every running fleet with zero operator
+  action. Brings the ML-KEM-768 hybrid post-quantum WireGuard handshake for
+  tailnet traffic between v1.106+ peers, multi-peer Linux throughput work, and
+  the Windows/macOS reliability fixes in 1.105/1.106. v1.106 raises no OS
+  floor: the macOS 13 minimum dates from v1.104, and Windows/Linux are
+  unchanged, so the published asset matrix (windows/linux/darwin ×
+  amd64/arm64) is identical. `go 1.27.4` in `mesh/go.mod` matches what
+  `tailscale.com v1.106.4` itself requires, so `actions/setup-go`
+  (`go-version-file`) picks the same toolchain CI builds with.
+- Artifact viewer root registry: the panel used to reach only `process.cwd()`,
+  plus a hardcoded `~/.claude/plans` and an `AIORDIE_ARTIFACT_EXTRA_ROOTS`
+  that was set nowhere in either repo, so the artifacts agents actually
+  produce (repo dotdir plans, `~/.claude/plans/*.md` from the ExitPlanMode
+  auto-open, skills, `~/.pi/`) sat out of bounds and the producer could only
+  guess a path and eat a `403` it had no way to act on. Roots are now a
+  registry built once at startup (`workspace` rw, `claude-plans` rw,
+  `claude` ro, `pi` ro, `extra:N` ro), canonicalized with the server's own
+  `_canonicalizePathSync` and compared lexically per request, with writes
+  gated by a separate validator so reads can be wide while writes stay
+  narrow. Two new routes make placement the server's decision instead of the
+  model's: `GET /roots` + `GET /browse` for discovery, and
+  `POST /:id/create` writing `<root>/.aiordie/artifacts/<slug>-<hash8>.<ext>`
+  atomically, content-addressed, inside a readable root by construction.
+  `GET /:id/view` is bounded and async behind a 4-slot gate; `POST
+  /:id/refresh` is a version bump plus one reload broadcast rather than a
+  second reader; `update`'s target is immutable (`409 TARGET_IMMUTABLE`,
+  retarget = `open`); ended reviews age out on the existing eviction tick.
+  The general file-browser sandbox is untouched. See ADR-0062 and
+  `docs/history/artifact-viewer-root-registry-2026.md`.
+
+### Fixed
+- Short-landscape assistant chooser fits at first paint on any font stack.
+  In the `max-height: 600px` range the chooser promises every tool card is
+  visible at once, but card height came from the description line, which wraps
+  differently per installed font: 55px rows on the 24.04 runner image, 67px on
+  26.04, so the last card ended 7px below the fold and
+  `76-client-visual-evidence` (which asserts the promise) went red on ubuntu
+  alone. Cards now drop the description in that range, leaving icon and name at
+  the 52px min-height. The full name and description stay in each card's
+  `aria-label`, so assistive tech is unaffected.
+- Playwright **1.60.0 → 1.61.0**, the first release whose platform registry
+  carries `ubuntu26.04-x64`. `ubuntu-latest` now resolves to the `ubuntu-26.04`
+  runner image, where 1.60.0 answers
+  `Playwright does not support chromium on ubuntu26.04-x64` and every browser
+  job died in the install step before a single test ran. 1.61.0 ships the
+  `ubuntu26.04-x64` dependency table plus the matching Chromium and WebKit
+  download paths. It also moves bundled Chromium 148 → 149 and WebKit
+  26.4 → 26.5, so both versions were measured against the committed
+  `09-visual-regression` baselines: identical outcome on each (same 4 pass,
+  same 5 fail, pixel ratios within 0.1% of each other), which means no visual
+  baseline churn is attributable to the bump. The floor in
+  `test/playwright-version-floor.test.js` moves up with it so a dependency
+  edit cannot walk back under the ubuntu-26.04 requirement.
+- Artifact content cap raised from 2 MiB to 10 MiB, and the real ceiling
+  made reachable. The cap was enforced twice, in two places, with two
+  unrelated numbers: the router compared against `maxArtifactBytes` while the
+  app-wide `express.json()` (~100 KB) parsed `create`/`update` bodies first,
+  so any document over ~75 KB died as an HTML `PayloadTooLargeError` no
+  matter what `AIORDIE_ARTIFACT_MAX_BYTES` said. `/api/artifact` is now
+  exempt from the app-wide parser and the router mounts its own derived from
+  the cap (`artifactBodyLimitBytes(cap) = cap * 4 + 1 MiB`), so raising the
+  env var raises both. The router's own 4-arg error handler answers an
+  over-limit body as structured `413 TOO_LARGE` (`{size, limit}`) and a
+  malformed one as `400 INVALID_REQUEST`, so a client's `JSON.parse` never
+  sees an Express HTML page.
 
 ### Performance
 - HOT-06 — TerminalBridge OSC 7: added a process-wide validated-path

@@ -46,6 +46,7 @@ const { ControlEventBus, EVENT_KINDS: CONTROL_EVENT_KINDS } = require('./control
 const TranscriptBuffer = require('./sticky-note-transcript');
 const { createControlRouter } = require('./control/routes');
 const { ArtifactReviewStore, createArtifactReviewRouter, createAssetTokenSigner, buildArtifactPushPayload, artifactPushEnabledFromEnv } = require('./artifact-review');
+const { buildArtifactRoots, createArtifactPathValidator } = require('./artifact-roots');
 const { deriveStatus, awaitingKindForPendingTool, awaitingFromScreen, TRUST_PROMPT_REGEX, DEFAULT_UNBOUND_QUIET_MS } = require('./control/session-status');
 const { detectAwaiting, detectTurnState } = require('./control/jsonl-awaiting');
 
@@ -284,18 +285,43 @@ class ClaudeCodeWebServer {
     let _baseFolder = process.cwd();
     try { _baseFolder = fs.realpathSync(_baseFolder); } catch (_) { /* keep cwd on failure */ }
     this.baseFolder = _baseFolder;
-    // Extra roots the ARTIFACT review routes (open/view only) may read, beyond
-    // baseFolder. Plan files live under ~/.claude/plans (outside the workspace),
-    // and an agent that can open them already has terminal/Read access to them —
-    // so the workspace sandbox would only block a legitimate review, not a real
-    // exfil path. General file-browser validatePath stays strict; this is
-    // artifact-scoped. Extend via AIORDIE_ARTIFACT_EXTRA_ROOTS (path-sep list).
-    this.artifactExtraRoots = (() => {
-      const roots = [path.join(os.homedir(), '.claude', 'plans')];
-      const extra = (process.env.AIORDIE_ARTIFACT_EXTRA_ROOTS || '').split(path.delimiter);
-      for (const r of extra) { if (r && r.trim()) roots.push(r.trim()); }
-      return roots.map((r) => { try { return fs.realpathSync(r); } catch (_) { return path.resolve(r); } });
+    // Read roots for the ARTIFACT review routes. The artifact panel is a HUMAN
+    // review surface for a file the agent already holds Read on: the session
+    // workspace (repo dotdirs included), plus the agent's own config trees
+    // (~/.claude, ~/.pi). The general file-browser validatePath stays strict
+    // (baseFolder only) -- uploads and browser edits are a different surface.
+    //
+    // Roots are canonicalized ONCE here (see src/artifact-roots.js): the old
+    // single-root shape re-canonicalized the root on every validation call, and
+    // artifact routes validate once per request plus once per sibling asset.
+    // ~/.claude/plans stays WRITABLE (the ExitPlanMode auto-open hook writes
+    // <plan>.aiordie.html beside the plan); everything else under ~/.claude and
+    // all of ~/.pi is read-only. `mode` is enforced, not documentary.
+    this.artifactRoots = buildArtifactRoots({
+      baseFolder: _baseFolder,
+      homedir: os.homedir(),
+      extraRoots: (process.env.AIORDIE_ARTIFACT_EXTRA_ROOTS || '').split(path.delimiter),
+      canonicalize: (p) => this._canonicalizePathSync(p),
+    });
+    this.artifactPathValidator = createArtifactPathValidator({
+      roots: this.artifactRoots,
+      canonicalize: (p) => this._canonicalizePathSync(p),
+    });
+    // Content cap for artifacts: the whole-file read GET /view performs and the
+    // inline document POST /create and POST /update accept. Widening the artifact
+    // roots to ~/.claude makes `projects/**/*.jsonl` (routinely 10s-100s of MB)
+    // reachable, and /view renders by reading the entire file into a string in a
+    // process that stays up for weeks. Override with AIORDIE_ARTIFACT_MAX_BYTES.
+    // The artifact router derives its HTTP body limit from this value (see
+    // artifactBodyLimitBytes), so raising it here also raises the body ceiling.
+    this.artifactMaxBytes = (() => {
+      const raw = parseInt(process.env.AIORDIE_ARTIFACT_MAX_BYTES, 10);
+      return Number.isFinite(raw) && raw > 0 ? raw : 10 * 1024 * 1024;
     })();
+    // Back-compat read-only view of the root dirs (older callers/tests).
+    this.artifactExtraRoots = this.artifactRoots
+      .filter((root) => root.id !== 'workspace')
+      .map((root) => root.dir);
     // Session duration in hours (default to 5 hours from first message)
     this.sessionDurationHours = parseFloat(process.env.CLAUDE_SESSION_HOURS || options.sessionHours || 5);
     
@@ -560,6 +586,15 @@ class ClaudeCodeWebServer {
       this._evictStaleSessions().catch((err) => {
         console.warn('Eviction sweep failed:', err && err.message);
       });
+      // Artifact reviews used to be immortal: POST /end kept the entry and only
+      // trimmed its payload, so a weeks-long server accumulated one Map entry per
+      // artifact ever reviewed. Ended reviews now age out; the hard cap evicts the
+      // oldest ended entry first. Open reviews are never timed out.
+      try {
+        this.artifactReviews.sweep({ endedTtlMs: 30 * 60 * 1000, maxEntries: 200 });
+      } catch (err) {
+        console.warn('Artifact review sweep failed:', err && err.message);
+      }
     }, 5 * 60 * 1000);
 
     // Diagnostics heartbeat: log a structured snapshot of leak-relevant
@@ -1118,32 +1153,23 @@ class ClaudeCodeWebServer {
   }
 
   /**
-   * Path validator for the ARTIFACT review routes (open/view): allows baseFolder
-   * (like validatePath) OR any configured artifactExtraRoots (plan dir etc.), so
-   * a plan stored outside the workspace can be reviewed. Same symlink
-   * canonicalization as validatePath; the general file sandbox is unchanged.
+   * Path validator for the ARTIFACT review routes (open/view/refresh/assets):
+   * the workspace OR one of the artifact roots in src/artifact-roots.js.
+   * Delegates to the shared validator so root canonicalization happens once, at
+   * construction, and the per-request comparison is lexical. The general file
+   * sandbox (validatePath) is untouched.
    */
   validateArtifactPath(targetPath) {
-    const base = this.validatePath(targetPath);
-    if (base.valid) return base;
-    // baseFolder rejected it — retry against the extra roots using the same
-    // canonicalization validatePath applied.
-    if (!targetPath) return base;
-    let canonicalPath = path.resolve(targetPath);
-    try {
-      if (fs.existsSync(canonicalPath)) {
-        canonicalPath = fs.realpathSync(canonicalPath);
-      } else {
-        const parent = path.dirname(canonicalPath);
-        if (parent && parent !== canonicalPath && fs.existsSync(parent)) {
-          canonicalPath = path.join(fs.realpathSync(parent), path.basename(canonicalPath));
-        }
-      }
-    } catch (_) { /* keep lexical form */ }
-    for (const root of this.artifactExtraRoots || []) {
-      if (this.isPathWithinRoot(canonicalPath, root)) return { valid: true, path: canonicalPath };
-    }
-    return { valid: false, error: 'Access denied: Path is outside the allowed directory' };
+    return this.artifactPathValidator.validate(targetPath);
+  }
+
+  /**
+   * Write validator for the ARTIFACT routes: same roots, but the matched root
+   * must be writable (`~/.claude` and `~/.pi` are read-only). Used by
+   * POST /update, whose target is the review's stored file.
+   */
+  validateArtifactWritePath(targetPath) {
+    return this.artifactPathValidator.validateWrite(targetPath);
   }
 
   /**
@@ -1502,18 +1528,25 @@ class ClaudeCodeWebServer {
     });
     this.app.use(cors());
     // Global JSON parser for normal endpoints (Express default ~100kb limit).
-    // The upload route mounts its own higher-limit parser (see
-    // POST /api/files/upload below); exempt it here so a base64 file body
-    // isn't rejected by the ~100kb default before the route runs. The
-    // trailing-slash normalization matches exactly the set of paths Express
-    // routes to that handler (`/api/files/upload` and `/api/files/upload/`).
+    // Two route families mount their own higher-limit parser and must be
+    // exempted, or the ~100kb default rejects the body before the route runs:
+    //  - the upload routes (see POST /api/files/upload below), whose base64
+    //    bodies are far larger than the default;
+    //  - /api/artifact, whose create/update bodies ARE the artifact. That router
+    //    mounts `express.json({ limit: artifactBodyLimitBytes(...) })` derived
+    //    from its own content cap, so the two limits cannot disagree and an
+    //    oversize body is answered in the router's JSON envelope instead of an
+    //    HTML body-parser page.
+    // The trailing-slash normalization matches exactly the set of paths Express
+    // routes to those handlers (`/api/files/upload` and `/api/files/upload/`).
     const _globalJsonParser = express.json();
     this.app.use((req, res, next) => {
       // Case-insensitive + trailing-slash-normalized to match Express's
       // default route matching (case-insensitive routing), so every form that
-      // reaches the upload handler is exempt from the ~100kb global parser.
+      // reaches those handlers is exempt from the ~100kb global parser.
       const p = req.path.replace(/\/+$/, '').toLowerCase() || '/';
       if (p === '/api/files/upload' || p === '/api/images/upload') return next();
+      if (p === '/api/artifact' || p.startsWith('/api/artifact/')) return next();
       return _globalJsonParser(req, res, next);
     });
     
@@ -1678,6 +1711,9 @@ class ClaudeCodeWebServer {
         ? (sessionId, text) => this._pushArtifactFeedbackToAgent(sessionId, text)
         : null,
       routeApprovalAction: (sessionId, action) => this._routeArtifactApproval(sessionId, action),
+      validateWritePath: (p) => this.validateArtifactWritePath(p),
+      roots: this.artifactRoots,
+      maxArtifactBytes: this.artifactMaxBytes,
     }));
 
     // Commands API removed
